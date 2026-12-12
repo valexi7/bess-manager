@@ -10,6 +10,7 @@ shape as `BESS_ENV_FILE` in gh-agent.sh), so no network or live board is needed.
 """
 
 import json
+import re
 import subprocess
 from pathlib import Path
 
@@ -1845,7 +1846,8 @@ def test_three_verdicts_spend_the_automatic_review_budget(tmp_path: Path) -> Non
     ]
     pr = _pr(939, isDraft=False, headRefOid="d", reviews=spent)
     actions = _actions_for(_run(tmp_path, [], [pr]), 939)
-    assert "escalated" in actions
+    # Head "d" is past the last verdict, so the escalation names the push.
+    assert "escalated_new_commits" in actions
     assert "request_review" not in actions
 
 
@@ -1883,7 +1885,64 @@ def test_open_prs_are_fetched_with_their_head_and_source() -> None:
     fetch = fetch[: fetch.index("\nfi")]
     assert "headRefOid" in fetch
     assert "isCrossRepository" in fetch
-    assert "commits" in fetch
+    assert "commits(" in fetch
+
+
+# GitHub rejects a GraphQL query whose worst-case node count exceeds this.
+GITHUB_NODE_LIMIT = 500_000
+
+
+def _graphql_node_cost(query: str) -> int:
+    """Worst-case node count GitHub charges a query: every connection costs the
+    product of its own `first`/`last` and those of every connection above it."""
+    cost, stack, pending, parens = 0, [1], 1, 0
+    for token in re.finditer(r"\b(?:first|last):\s*(\d+)|[{}()]", query):
+        if token.group(1):
+            pending = int(token.group(1))
+        elif token.group(0) in "()":
+            parens += 1 if token.group(0) == "(" else -1
+        elif parens:
+            continue  # an object-valued argument, e.g. orderBy: {...}
+        elif token.group(0) == "{":
+            if pending > 1:
+                cost += stack[-1] * pending
+            stack.append(stack[-1] * pending)
+            pending = 1
+        else:
+            stack.pop()
+    return cost
+
+
+def test_the_live_pr_fetch_stays_under_githubs_node_limit() -> None:
+    """#958: `gh pr list --json commits` expands every commit's `authors`
+    connection -- 100 PRs x 100 commits x 100 authors = 1,000,000 nodes -- and
+    GitHub refused the whole query, so every pass died before reporting. The
+    tests never saw it because they feed PRs through RHYTHM_PRS_FILE. Pin the
+    query shape instead: commits come from a query that names only the fields
+    the staleness check reads, and its cost is computed here."""
+    source = SCRIPT.read_text()
+    fetch = source[source.index("prs=$(gh pr list") :]
+    fetch = fetch[: fetch.index("\nfi")]
+    pr_list = fetch[: fetch.index(")")]
+    assert "commits" not in pr_list, "gh pr list's commits field traverses authors"
+    query = re.search(r"query=['\"](.*?)['\"]", fetch, re.S)
+    assert query, "commits must come from an explicit GraphQL query"
+    assert "author" not in query.group(1)
+    assert 0 < _graphql_node_cost(query.group(1)) <= GITHUB_NODE_LIMIT
+
+
+def test_the_node_cost_estimator_counts_nested_connections() -> None:
+    """The estimator itself, against the query that broke: the gh field
+    expansion of commits is 100 x 100 x 100 nodes."""
+    broken = "{ prs(first: 100) { commits(first: 100) { authors(first: 100) { x } } } }"
+    assert _graphql_node_cost(broken) > GITHUB_NODE_LIMIT
+    # Argument objects are not selection sets: the real query's orderBy must
+    # not swallow pullRequests' own multiplier.
+    ordered = (
+        "{ prs(first: 100, orderBy: {field: X, direction: DESC}) "
+        "{ commits(last: 100) { oid } } }"
+    )
+    assert _graphql_node_cost(ordered) == 100 + 100 * 100
 
 
 def _commit(oid: str, headline: str) -> dict:
@@ -1947,3 +2006,86 @@ def test_a_dismissed_review_is_not_the_last_verdict(tmp_path: Path) -> None:
         reviews=[{"state": "APPROVED"}, {"state": "DISMISSED"}],
     )
     assert _actions_for(_run(tmp_path, [], [pr]), 948) == {"awaiting_maintainer"}
+
+
+def _three_rounds_fork(**over: object) -> dict:
+    """#939's shape: a fork PR, out of draft, three CHANGES_REQUESTED verdicts,
+    the last one on commit "c"."""
+    pr = _pr(
+        939,
+        isDraft=False,
+        isCrossRepository=True,
+        reviewDecision="CHANGES_REQUESTED",
+        headRefOid="c",
+        commits=[
+            _commit("a", "feat: first try"),
+            _commit("b", "fix: address review"),
+            _commit("c", "fix: address re-review"),
+        ],
+        reviews=[
+            {"state": "CHANGES_REQUESTED", "commit": {"oid": "a"}},
+            {"state": "CHANGES_REQUESTED", "commit": {"oid": "b"}},
+            {"state": "CHANGES_REQUESTED", "commit": {"oid": "c"}},
+        ],
+    )
+    pr.update(over)
+    return pr
+
+
+def test_a_push_after_the_last_of_three_rounds_is_a_new_action(
+    tmp_path: Path,
+) -> None:
+    """The hourly gate fingerprints `subject verb`. A contributor push onto a
+    PR already escalated for three rounds changed nothing in that fingerprint,
+    so the gate never started a pass and nobody was told (#962)."""
+    pushed = _three_rounds_fork(
+        headRefOid="d",
+        commits=[
+            _commit("a", "feat: first try"),
+            _commit("b", "fix: address review"),
+            _commit("c", "fix: address re-review"),
+            _commit("d", "fix: address third review"),
+        ],
+    )
+    action = next(
+        a for a in _run(tmp_path, [], [pushed])["actions"] if a.get("pr") == 939
+    )
+    assert action["action"] == "escalated_new_commits"
+    assert action["rank"] == 0
+    assert "waiting for your review" in action["detail"]
+
+
+def test_three_rounds_with_no_push_since_stay_escalated(tmp_path: Path) -> None:
+    actions = _actions_for(_run(tmp_path, [], [_three_rounds_fork()]), 939)
+    assert actions == {"escalated"}
+
+
+def test_a_draft_push_after_three_rounds_stays_escalated(tmp_path: Path) -> None:
+    """A draft belongs to its implement-issue session, not to the
+    maintainer's review queue, so its pushes do not ask for a review."""
+    draft = _three_rounds_fork(
+        isDraft=True,
+        headRefOid="d",
+        commits=[
+            _commit("a", "feat: first try"),
+            _commit("b", "fix: address review"),
+            _commit("c", "fix: address re-review"),
+            _commit("d", "fix: address third review"),
+        ],
+    )
+    assert _actions_for(_run(tmp_path, [], [draft]), 939) == {"escalated"}
+
+
+def test_a_main_merge_after_three_rounds_is_not_a_new_action(tmp_path: Path) -> None:
+    """A merge of main is not new code (the verdict-staleness rule), so it
+    must not wake the gate either."""
+    merged = _three_rounds_fork(
+        headRefOid="m",
+        commits=[
+            _commit("a", "feat: first try"),
+            _commit("b", "fix: address review"),
+            _commit("c", "fix: address re-review"),
+            _commit("m", "Merge branch 'main' into fix/x"),
+        ],
+    )
+    assert _actions_for(_run(tmp_path, [], [merged]), 939) == {"escalated"}
